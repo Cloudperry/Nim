@@ -897,20 +897,33 @@ proc resetLoc(p: BProc, loc: var TLoc) =
       # field, so disabling this should be safe:
       genObjectInit(p, cpsStmts, loc.t, loc, constructObj)
     else:
-      # array passed as argument decayed into pointer, bug #7332
-      # so we use getTypeDesc here rather than rdLoc(loc)
-      let tyDesc = getTypeDesc(p.module, loc.t, descKindFromSymKind mapTypeChooser(loc))
       if p.module.compileToCpp and isOrHasImportedCppType(typ):
-        if lfIndirect in loc.flags:
-          #C++ cant be just zeroed. We need to call the ctors
-          var tmp = getTemp(p, loc.t)
+        if typ.kind == tyArray:
+          let arraySize = lengthOrd(p.config, typ.indexType)
+          if arraySize > 0:
+            let info = if loc.lode != nil: loc.lode.info else: unknownLineInfo
+            var i: TLoc = getTemp(p, getSysType(p.module.g.graph, unknownLineInfo, tyInt))
+            p.s(cpsStmts).addForRangeExclusive(i.snippet, cIntValue(0), cIntValue(arraySize)):
+              var elem = initLoc(locExpr, newNodeIT(nkEmpty, info, typ.elementType), loc.storage)
+              elem.snippet = subscript(rdLoc(loc), i.snippet)
+              resetLoc(p, elem)
+          return
+        else:
+          # C++ objects/tuples cannot be zeroed with memset; construct in-place
+          # so C++ members run their constructors and Nim fields are value-initialized.
+          p.module.includeHeader("<new>")
+          var didGenTemp = false
           let ral = addrLoc(p.config, loc)
-          let ratmp = addrLoc(p.config, tmp)
-          p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimCopyMem"),
-            cCast(CPointer, ral),
-            cCast(CConstPointer, ratmp),
-            cSizeof(tyDesc))
+          let init = genCppConstructorExpr(p.module, p, typ, didGenTemp)
+          p.s(cpsStmts).addStmt():
+            p.s(cpsStmts).add("::new (")
+            p.s(cpsStmts).add(cCast(CPointer, ral))
+            p.s(cpsStmts).add(") ")
+            p.s(cpsStmts).add(init)
       else:
+        # array passed as argument decayed into pointer, bug #7332
+        # so we use getTypeDesc here rather than rdLoc(loc)
+        let tyDesc = getTypeDesc(p.module, loc.t, descKindFromSymKind mapTypeChooser(loc))
         let ral = addrLoc(p.config, loc)
         p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimZeroMem"),
           cCast(CPointer, ral),
